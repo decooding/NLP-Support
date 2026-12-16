@@ -230,7 +230,7 @@ async def health_check() -> dict[str, str]:
 
 
 @router.get("/ready", summary="Readiness probe")
-async def readiness_check(request: Request) -> dict[str, str]:
+def readiness_check(request: Request) -> dict[str, str]:
     """Returns 200 only when models are loaded and warmed up."""
     pipeline = getattr(request.app.state, "pipeline", None)
     if not pipeline or not pipeline.system1.is_ready:
@@ -238,6 +238,11 @@ async def readiness_check(request: Request) -> dict[str, str]:
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="System 1 model not yet loaded or ready.",
         )
+    storage = get_storage(request)
+    if storage.pg:
+        if not storage.check_postgres():
+            raise HTTPException(status_code=503, detail="Database unavailable")
+        return {"status": "ready", "storage": "postgresql"}
     return {"status": "ready"}
 
 

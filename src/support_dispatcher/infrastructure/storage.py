@@ -41,16 +41,18 @@ class TicketStorage:
         self._lock = RLock()
         self.pg = path.startswith(("postgres://", "postgresql://"))
         self.db: Any
+        self._dsn = path if self.pg else ""
+        self._last_use = time.monotonic()
+        self._in_transaction = False
         if self.pg:
-            import psycopg
-            self.db = psycopg.connect(path, autocommit=True)
+            self.db = self._connect_pg()
         else:
             if path != ":memory:":
                 Path(path).parent.mkdir(parents=True, exist_ok=True)
             self.db = sqlite3.connect(path, timeout=10, check_same_thread=False, isolation_level=None)
             self.db.execute("PRAGMA journal_mode=WAL")
         self._cleanup = weakref.finalize(self, self.db.close)
-        for statement in (
+        statements = (
             """CREATE TABLE IF NOT EXISTS tickets (
                 id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL,
                 status TEXT NOT NULL, category TEXT NOT NULL, record TEXT NOT NULL)""",
@@ -61,24 +63,83 @@ class TicketStorage:
             """CREATE TABLE IF NOT EXISTS claims (
                 id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, owner TEXT NOT NULL,
                 expires DOUBLE PRECISION NOT NULL)""",
-        ):
-            self.db.execute(statement)
+        )
+        if self.pg:
+            # Concurrent cold starts must not race while creating the same tables.
+            with self._transaction("nlp-support:bootstrap"):
+                for statement in statements:
+                    self.db.execute(statement)
+        else:
+            for statement in statements:
+                self.db.execute(statement)
+
+    def _connect_pg(self) -> Any:
+        import psycopg
+
+        return psycopg.connect(self._dsn, autocommit=True, connect_timeout=8,
+                               prepare_threshold=None)
+
+    @contextmanager
+    def _session(self) -> Iterator[None]:
+        """Check idle connections before use. Never replay a transaction."""
+        with self._lock:
+            if self.pg and self._cleanup.alive and not self._in_transaction:
+                import psycopg
+
+                if not self.db.closed and time.monotonic() - self._last_use > 15:
+                    try:
+                        self.db.execute("SELECT 1").fetchone()
+                    except psycopg.OperationalError:
+                        self.db.close()
+                if self.db.closed:
+                    fresh = self._connect_pg()
+                    self._cleanup()
+                    self.db = fresh
+                    self._cleanup = weakref.finalize(self, fresh.close)
+                self._last_use = time.monotonic()
+            yield
+
+    def check_postgres(self) -> bool:
+        """Verify database connectivity and access to the schema without reading tickets."""
+        import psycopg
+
+        try:
+            with self._session():
+                row = self.db.execute(
+                    "SELECT has_table_privilege('tickets', 'SELECT') AND "
+                    "has_table_privilege('tickets', 'INSERT') AND "
+                    "has_table_privilege('tickets', 'UPDATE') AND "
+                    "has_table_privilege('tickets', 'DELETE') AND "
+                    "has_table_privilege('feedback', 'DELETE') AND "
+                    "has_table_privilege('feedback', 'INSERT') AND "
+                    "has_table_privilege('feedback', 'SELECT') AND "
+                    "has_table_privilege('claims', 'INSERT') AND "
+                    "has_table_privilege('claims', 'SELECT') AND "
+                    "has_table_privilege('claims', 'DELETE')"
+                ).fetchone()
+                return bool(row and row[0])
+        except psycopg.Error:
+            return False
 
     def _sql(self, sql: str, *params: Any) -> Any:
         return self.db.execute(sql.replace("?", "%s") if self.pg else sql, params)
 
     @contextmanager
     def _transaction(self, key: str) -> Iterator[None]:
-        with self._lock:
+        with self._session():
             self.db.execute("BEGIN" if self.pg else "BEGIN IMMEDIATE")
+            self._in_transaction = True
             try:
                 if self.pg:
                     self._sql("SELECT pg_advisory_xact_lock(hashtext(?))", key)
                 yield
                 self.db.execute("COMMIT")
             except BaseException:
-                self.db.execute("ROLLBACK")
+                if not self.pg or not self.db.closed:
+                    self.db.execute("ROLLBACK")
                 raise
+            finally:
+                self._in_transaction = False
 
     def close(self) -> None:
         with self._lock:
@@ -128,7 +189,7 @@ class TicketStorage:
             return True
 
     def release(self, key: str, owner: str) -> None:
-        with self._lock:
+        with self._session():
             self._sql("DELETE FROM claims WHERE id=? AND owner=?", key, owner)
 
     def finish(self, ticket: Ticket, result: ClassificationResult, owner: str) -> TicketRecord:
@@ -145,7 +206,7 @@ class TicketStorage:
         return record
 
     def get(self, ticket_id: str) -> TicketRecord | None:
-        with self._lock:
+        with self._session():
             row = self._sql("SELECT record FROM tickets WHERE id=?", ticket_id).fetchone()
             return TicketRecord.model_validate_json(row[0]) if row else None
 
@@ -158,7 +219,7 @@ class TicketStorage:
         if category:
             sql += " AND category=?"
             args.append(category.value)
-        with self._lock:
+        with self._session():
             rows = self._sql(sql + " ORDER BY id LIMIT ? OFFSET ?", *args, limit, offset).fetchall()
             return [TicketRecord.model_validate_json(row[0]) for row in rows]
 
@@ -222,7 +283,7 @@ class TicketStorage:
             return changed
 
     def history(self, ticket_id: str) -> list[dict[str, Any]]:
-        with self._lock:
+        with self._session():
             rows = self._sql("SELECT revision,payload,created FROM feedback WHERE ticket=? ORDER BY revision",
                              ticket_id).fetchall()
             return [dict(revision=r, update=json.loads(p), at=t) for r, p, t in rows]
@@ -244,7 +305,7 @@ class TicketStorage:
             return bool(self._sql("DELETE FROM tickets WHERE id=?", ticket_id).rowcount)
 
     def count(self) -> int:
-        with self._lock:
+        with self._session():
             return int(self._sql("SELECT count(*) FROM tickets").fetchone()[0])
 
     def get_stats(self) -> TicketStatsResponse:

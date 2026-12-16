@@ -17,7 +17,15 @@ from support_dispatcher.core.config import Settings  # noqa: E402
 
 def vercel_settings() -> Settings:
     settings = Settings()
-    if os.getenv("VERCEL_ENV") == "preview" and "DATABASE_PATH" not in settings.model_fields_set:
+    if os.getenv("VERCEL_ENV") in {"preview", "production"}:
+        settings.ENVIRONMENT = "production"
+    # Neon injects a pooled URI into this project's Preview environment.
+    if "NLP_DATABASE_URL" in os.environ:
+        uri = os.environ["NLP_DATABASE_URL"].strip()
+        if not uri.startswith(("postgresql://", "postgres://")):
+            raise ValueError("NLP_DATABASE_URL must be a PostgreSQL URI")
+        settings.DATABASE_PATH = uri
+    elif os.getenv("VERCEL_ENV") == "preview" and "DATABASE_PATH" not in settings.model_fields_set:
         # Preview instances have no writable project directory or shared local disk.
         settings.DATABASE_PATH = ":memory:"
     return settings
