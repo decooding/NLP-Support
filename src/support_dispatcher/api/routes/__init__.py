@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import secrets
 import uuid
-from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi.responses import HTMLResponse
 from prometheus_client import generate_latest
 
 from support_dispatcher.domain.models import (
     ClassificationResult,
+    QueueReceipt,
     Ticket,
     TicketCategory,
     TicketCreate,
@@ -22,7 +26,26 @@ from support_dispatcher.infrastructure.storage import TicketStorage
 from support_dispatcher.pipeline.orchestrator import DispatcherPipeline
 from support_dispatcher.review.queue import ReviewQueue
 
-router = APIRouter()
+
+def require_access(request: Request) -> None:
+    settings = request.app.state.settings
+    path = request.scope["path"]
+    if path in ("/health", "/ready", "/operator"):
+        return
+    integration = request.method == "POST" and (
+        path in ("/classify", "/tickets") or path.endswith("/ack")
+    )
+    token = settings.INTEGRATION_TOKEN if integration else settings.OPERATOR_TOKEN
+    if not token and settings.ENVIRONMENT in {"development", "test"} and not (
+        settings.INTEGRATION_TOKEN or settings.OPERATOR_TOKEN
+    ):
+        return
+    supplied = request.headers.get("authorization", "")
+    if not token or not secrets.compare_digest(supplied.encode(), ("Bearer " + token).encode()):
+        raise HTTPException(status_code=401, detail="Authorization required")
+
+
+router = APIRouter(dependencies=[Depends(require_access)])
 
 
 def get_pipeline(request: Request) -> DispatcherPipeline:
@@ -39,15 +62,19 @@ def get_pipeline(request: Request) -> DispatcherPipeline:
 def get_storage(request: Request) -> TicketStorage:
     """Dependency injector extracting ticket storage from app state."""
     storage = getattr(request.app.state, "ticket_storage", None)
-    if storage is None:
-        # Fallback in-memory storage if initialized outside lifespan
-        storage = TicketStorage()
+    if not isinstance(storage, TicketStorage):
+        raise HTTPException(status_code=503, detail="Storage unavailable")
     return storage
 
 
 def get_review_queue(request: Request) -> ReviewQueue | None:
     """Dependency injector extracting review queue from app state."""
     return getattr(request.app.state, "review_queue", None)
+
+
+@router.get("/operator", response_class=HTMLResponse, include_in_schema=False)
+def operator_console() -> str:
+    return Path(__file__).resolve().parents[1].joinpath("operator.html").read_text(encoding="utf8")
 
 
 # --- Core Classification ---
@@ -87,23 +114,25 @@ async def create_ticket(
     )
 
     result = await pipeline.process_ticket(ticket)
-    now_iso = datetime.now(timezone.utc).isoformat()
+    record = storage.get(result.ticket_id)
+    if record is None:
+        raise HTTPException(status_code=409, detail="Ticket was deleted during processing")
+    return record
 
-    record = TicketRecord(
-        ticket_id=ticket.ticket_id,
-        text=ticket.text,
-        metadata=ticket.metadata,
-        category=result.category,
-        confidence=result.confidence,
-        source=result.source,
-        status=result.status,
-        trace_id=result.trace_id,
-        model_version=result.model_version,
-        draft_reply=result.draft_reply,
-        created_at=now_iso,
-        updated_at=now_iso,
-    )
-    return storage.save(record)
+
+@router.post("/tickets/{ticket_id}/ack")
+def acknowledge(ticket_id: str, receipt: QueueReceipt,
+                storage: TicketStorage = Depends(get_storage)) -> dict[str, str]:
+    record = storage.update(ticket_id, TicketUpdate(actual_queue=receipt.actual_queue,
+                                                    event_id=receipt.event_id))
+    if not record:
+        raise HTTPException(status_code=404, detail="Unknown ticket")
+    return {"ticket_id": ticket_id, "actual_queue": record.actual_queue or ""}
+
+
+@router.get("/tickets/{ticket_id}/history")
+def history(ticket_id: str, storage: TicketStorage = Depends(get_storage)) -> list[dict[str, Any]]:
+    return storage.history(ticket_id)
 
 
 @router.get(
@@ -162,7 +191,6 @@ async def update_ticket(
     ticket_id: str,
     update: TicketUpdate,
     storage: TicketStorage = Depends(get_storage),
-    review_queue: ReviewQueue | None = Depends(get_review_queue),
 ) -> TicketRecord:
     """Updates ticket status or category, recording operator feedback in HITL queue."""
     updated = storage.update(ticket_id, update)
@@ -171,10 +199,6 @@ async def update_ticket(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Ticket '{ticket_id}' not found.",
         )
-
-    # If resolved by operator with category, synchronize with HITL review queue
-    if update.category and update.resolved_by and review_queue:
-        review_queue.resolve(ticket_id, update.category.value, update.resolved_by)
 
     return updated
 

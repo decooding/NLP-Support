@@ -6,7 +6,8 @@ import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
-from support_dispatcher.domain.models import ClassificationResult, Ticket
+from support_dispatcher.domain.models import ClassificationResult, Ticket, TicketStatus
+from support_dispatcher.infrastructure.storage import TicketStorage
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +26,8 @@ class ReviewItem:
 class ReviewQueue:
     """Manages tickets waiting for manual human review and collects corrected annotations."""
 
-    def __init__(self) -> None:
+    def __init__(self, storage: TicketStorage | None = None) -> None:
+        self.storage = storage
         self._queue: dict[str, ReviewItem] = {}
         self._dataset_collector: list[dict[str, str]] = []
 
@@ -52,4 +54,6 @@ class ReviewQueue:
 
     def size(self) -> int:
         """Returns pending review queue length."""
+        if self.storage:
+            return self.storage.get_stats().by_status.get(TicketStatus.PENDING_MANUAL_REVIEW.value, 0)
         return len(self._queue)

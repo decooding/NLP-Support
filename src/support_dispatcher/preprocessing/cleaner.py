@@ -28,7 +28,9 @@ class Preprocessor:
 
         # Убираем невидимые управляющие символы и нормализуем пробелы
         text = re.sub(r"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]", "", text)
-        text = re.sub(r"\s+", " ", text)
+        text = re.sub(r"\s+", " ", text).strip()
+        if not text:
+            raise ValidationError("Ticket text cannot be empty.")
         return text
 
     def is_duplicate(self, ticket_id: str) -> bool:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -18,7 +20,15 @@ class Settings(BaseSettings):
     # General / Application
     APP_NAME: str = "Smart Support Dispatcher"
     DEBUG: bool = False
-    ENVIRONMENT: str = "production"
+    ENVIRONMENT: Literal["development", "test", "production"] = "development"
+    DATABASE_PATH: str = "data/private/dispatcher.sqlite3"
+    INTEGRATION_TOKEN: str | None = None
+    OPERATOR_TOKEN: str | None = None
+    SYSTEM2_MODE: Literal["disabled", "mock", "gemini"] = "disabled"
+    S1_MODEL_PATH: str | None = None
+    S1_CANDIDATE_PATH: str | None = None
+    S1_CANARY_PERCENT: int = Field(default=0, ge=0, le=100)
+    SHADOW_ONLY: bool = False
 
     # System 1 (Laya Fast-Path / Hugging Face Spaces Docker Server)
     LAYA_MODEL_NAME: str = "multilingual"

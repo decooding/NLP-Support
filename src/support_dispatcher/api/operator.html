@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Проверка заявок · Диспетчер</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f9;color:#10233c;font:16px/1.5 system-ui,sans-serif}
+main{max-width:1080px;margin:auto;padding:24px}h1{font-size:28px;margin:0 0 20px}h2{font-size:19px;margin-top:0}
+section,aside{padding:22px;background:white;border:1px solid #dbe2ec;border-radius:14px}
+nav,.row{display:flex;align-items:end;gap:12px;flex-wrap:wrap}nav{margin-bottom:16px}
+.grid{display:grid;grid-template-columns:1fr 1.8fr;gap:18px}
+label{display:grid;gap:4px;color:#405671;font-size:14px;flex:1}
+button,select,input{font:inherit;padding:9px 12px;border-radius:7px;border:1px solid #bac9dc;background:white;color:#10233c;min-width:0}
+button{cursor:pointer}button:hover{border-color:#2372b4;background:#eef6ff}
+.primary,.primary:hover{background:#14568e;color:white}
+#list button{display:block;width:100%;text-align:left;margin:6px 0;font-size:14px;overflow-wrap:anywhere}
+#message{color:#994b12;min-height:26px}#text{white-space:pre-wrap;overflow-wrap:anywhere;padding:16px;background:#f3f7fb;border-radius:8px}
+#pred{color:#245f62}small{color:#536a85}form>*{margin-top:12px}
+[hidden]{display:none!important}@media(max-width:720px){.grid{grid-template-columns:1fr}main{padding:14px}}
+</style>
+<main>
+<h1>Проверка заявок</h1>
+<nav>
+<label>Оператор<input id="who" autocomplete="off" placeholder="Идентификатор"></label>
+<label>Токен оператора<input id="key" type="password" autocomplete="off" placeholder="Если настроен"></label>
+<label>Очередь<select id="filter"><option value="PENDING_MANUAL_REVIEW">Нужна проверка</option><option value="ROUTED">Назначены автоматически</option><option value="">Все заявки</option></select></label>
+<button id="load" class="primary">Открыть</button>
+</nav>
+<div id="message" role="status"></div>
+<div class="grid">
+<aside><h2>Заявки</h2><div id="list">Выберите очередь и нажмите «Открыть».</div>
+<div class="row"><button id="prev" disabled>Назад</button><button id="next" disabled>Далее</button></div>
+</aside>
+<section><h2 id="title">Решение оператора</h2>
+<small id="hint">Откройте заявку слева. Ошибочные автоматические назначения тоже можно исправлять.</small>
+<form id="review" hidden>
+<div id="text"></div><div id="pred"></div>
+<label>Действие<select id="action">
+<option value="correct">Исправить категорию</option>
+<option value="confirm">Подтвердить текущую категорию</option>
+<option value="uncertain">Недостаточно данных</option>
+<option value="dispute">Передать второму специалисту</option>
+<option value="adjudicate">Разрешить спор вторым специалистом</option>
+<option value="transfer">Перевести по организационной причине</option>
+</select></label>
+<label id="choice">Подтверждённая категория<select id="category" required>
+<option value="">Выберите категорию</option>
+<option value="SED">СЭД</option><option value="DKA">Кадровые процессы</option>
+<option value="TECHNICAL_BUG">Техническая ошибка</option><option value="FEATURE_REQUEST">Доработка</option>
+<option value="GENERAL_INQUIRY">Консультация</option><option value="OTHER">Другое</option>
+</select></label>
+<label>Комментарий<input id="note" placeholder="Без персональных данных"></label>
+<div><small>К обучению допускаются подтверждённые метки. Переводы и неразрешённые споры исключаются.</small></div>
+<button id="submit" class="primary">Сохранить решение</button>
+</form></section></div></main>
+<script>
+const el=id=>document.getElementById(id);
+let offset=0, ticket=null;
+async function api(path,options={}) {
+ const headers={'Content-Type':'application/json'};
+ if(el('key').value)headers.Authorization='Bearer '+el('key').value;
+ const r=await fetch(path,{...options,headers,cache:'no-store'});
+ if(!r.ok)throw Error(({401:'Проверьте токен оператора.',409:'Конфликт правки. Обновите список. Для спорной заявки требуется второй специалист.',422:'Проверьте заполнение полей.'})[r.status]||'Не удалось получить данные.');
+ return r.json();
+}
+function action() {
+ const needs=['correct','transfer','adjudicate'].includes(el('action').value);
+ el('choice').hidden=!needs;
+ el('category').disabled=!needs;
+}
+function openTicket(t) {
+ ticket=t;el('review').reset();el('hint').hidden=true;el('review').hidden=false;
+ el('title').textContent=t.ticket_id+' · '+t.category;
+ el('text').textContent=t.text;
+ const p=t.original?.system1;
+ el('pred').textContent=p?'Первый прогноз — '+p.category+' · '+p.version+' · оценка '+p.confidence.toFixed(3):'';
+ if(['dispute','uncertain'].includes(t.feedback))el('action').value='adjudicate';
+ action();
+}
+async function load(start,notice='') {
+ el('review').hidden=true;el('hint').hidden=false;el('title').textContent='Решение оператора';
+ el('message').textContent=notice;el('list').replaceChildren();
+ try {
+  const f=el('filter').value;
+  const rows=await api('/tickets?limit=16&offset='+start+(f?'&status='+f:''));
+  offset=start;el('prev').disabled=!start;el('next').disabled=rows.length<16;
+  if(!rows.length)el('list').textContent='В очереди нет заявок.';
+  for(const row of rows.slice(0,15)){
+   const b=document.createElement('button');b.textContent=row.ticket_id+' · '+row.category;
+   b.onclick=()=>openTicket(row);el('list').appendChild(b);
+  }
+ } catch(e){el('message').textContent=e.message;}
+}
+el('action').onchange=action;
+el('load').onclick=()=>load(0);
+el('prev').onclick=()=>load(Math.max(0,offset-15));
+el('next').onclick=()=>load(offset+15);
+el('review').onsubmit=async e=>{
+ e.preventDefault();
+ const resolved_by=el('who').value.trim();
+ if(!resolved_by){el('message').textContent='Укажите идентификатор оператора.';return;}
+ const data={feedback:el('action').value,resolved_by,expected_revision:ticket.revision,
+             event_id:crypto.randomUUID()};
+ if(!el('category').disabled)data.category=el('category').value;
+ if(el('note').value)data.operator_notes=el('note').value;
+ el('submit').disabled=true;
+ try {
+  await api('/tickets/'+encodeURIComponent(ticket.ticket_id),{method:'PATCH',body:JSON.stringify(data)});
+  await load(offset,'Решение сохранено.');
+ } catch(e){el('message').textContent=e.message;} finally {el('submit').disabled=false;}
+};
+</script></html>

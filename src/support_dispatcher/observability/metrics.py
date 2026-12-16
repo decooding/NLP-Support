@@ -60,3 +60,8 @@ def log_audit_event(
         status,
         extra_details,
     )
+
+DECISIONS = Counter("support_dispatcher_decisions", "Final routing reason", ["reason"])
+ATTEMPT_LATENCY = Histogram("support_dispatcher_attempt_seconds", "Time spent on one Gemini call")
+ATTEMPTS = Counter("support_dispatcher_gemini_attempts", "External Gemini attempts")
+TOKENS = Counter("support_dispatcher_gemini_tokens", "Gemini tokens", ["kind"])

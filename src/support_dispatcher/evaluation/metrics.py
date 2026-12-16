@@ -65,11 +65,11 @@ def compute_selective_metrics(
     y_pred: Sequence[str],
     confidences: Sequence[float],
     threshold: float,
-) -> dict[str, float]:
+) -> dict[str, float | int | None]:
     """Computes Coverage, Selective Accuracy, and System 2 Fallback Rate at a given threshold."""
     total = len(y_true)
     if total == 0:
-        return {"coverage": 0.0, "selective_accuracy": 0.0, "fallback_rate": 0.0}
+        return {"accepted": 0, "coverage": 0.0, "selective_accuracy": None, "fallback_rate": None}
 
     accepted_indices = [i for i, c in enumerate(confidences) if c >= threshold]
     accepted_count = len(accepted_indices)
@@ -81,10 +81,11 @@ def compute_selective_metrics(
         correct_accepted = sum(1 for i in accepted_indices if y_true[i] == y_pred[i])
         selective_acc = correct_accepted / accepted_count
     else:
-        selective_acc = 1.0
+        selective_acc = None
 
     return {
         "coverage": round(coverage, 4),
-        "selective_accuracy": round(selective_acc, 4),
+        "accepted": accepted_count,
+        "selective_accuracy": round(selective_acc, 4) if selective_acc is not None else None,
         "fallback_rate": round(fallback_rate, 4),
     }

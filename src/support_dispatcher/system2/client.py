@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from support_dispatcher.core.config import FallbackError
 from support_dispatcher.domain.models import TicketCategory
+from support_dispatcher.observability.metrics import ATTEMPTS, ATTEMPT_LATENCY, TOKENS
+from support_dispatcher.privacy import mask_personal_data
 
 logger = logging.getLogger(__name__)
 
@@ -20,7 +23,7 @@ class GeminiClassificationResponse(BaseModel):
         ..., description="Classification category strictly from taxonomy"
     )
     confidence: float = Field(..., ge=0.0, le=1.0, description="Confidence score")
-    reasoning: str = Field(..., description="Chain of thought explanation")
+    reasoning: str = Field(..., description="Brief classification justification")
     draft_reply: str | None = Field(
         default=None, description="Optional draft response for support team"
     )
@@ -62,7 +65,9 @@ class GeminiClient:
         model_name: str = "gemini-2.5-flash",
         timeout: float = 3.5,
         max_retries: int = 2,
+        mode: str = "gemini",
     ) -> None:
+        self.mode = mode
         self.api_key = api_key
         self.model_name = model_name
         self.timeout = timeout
@@ -72,52 +77,71 @@ class GeminiClient:
         """Invokes Gemini LLM with timeout, retry backoff, and strict schema parsing."""
         prompt = (
             f"<user_ticket>\n"
-            f"{masked_text}\n"
+            f"{mask_personal_data(masked_text)}\n"
             f"</user_ticket>\n"
             f"Классифицируй обращение внутри тегов <user_ticket>."
         )
 
-        # Если ключ не задан или тестовое окружение без API — детерминированный fallback анализ
-        if not self.api_key or self.api_key.startswith("mock_") or self.api_key == "test_key":
-            return self._mock_llm_response(masked_text)
+        if self.mode == "mock":
+            return self._mock_llm_response(mask_personal_data(masked_text))
+        if self.mode != "gemini" or not self.api_key:
+            raise FallbackError("System 2 disabled or missing credentials")
 
         # Вызов реального Google GenAI SDK с ретраями
         try:
             from google import genai
             from google.genai import types
 
-            client = genai.Client(api_key=self.api_key)
+            client = genai.Client(
+                api_key=self.api_key,
+                http_options=types.HttpOptions(
+                    timeout=max(10000, int(self.timeout * 1000)),
+                    retry_options=types.HttpRetryOptions(attempts=1),
+                ),
+            )
 
-            for attempt in range(self.max_retries + 1):
-                try:
-                    response = await asyncio.wait_for(
-                        asyncio.to_thread(
-                            client.models.generate_content,
-                            model=self.model_name,
-                            contents=prompt,
-                            config=types.GenerateContentConfig(
-                                system_instruction=SYSTEM_PROMPT,
-                                response_mime_type="application/json",
-                                response_schema=GeminiClassificationResponse,
+            async with client.aio as async_client:
+                for attempt in range(self.max_retries + 1):
+                    started = time.monotonic()
+                    try:
+                        ATTEMPTS.inc()
+                        response = await asyncio.wait_for(
+                            async_client.models.generate_content(
+                                model=self.model_name,
+                                contents=prompt,
+                                config=types.GenerateContentConfig(
+                                    system_instruction=SYSTEM_PROMPT,
+                                    response_mime_type="application/json",
+                                    response_schema=GeminiClassificationResponse,
+                                    temperature=0,
+                                ),
                             ),
-                        ),
-                        timeout=self.timeout,
-                    )
-                    raw_text = response.text or "{}"
-                    parsed = GeminiClassificationResponse.model_validate_json(raw_text)
-                    return parsed
-                except asyncio.TimeoutError:
-                    if attempt == self.max_retries:
-                        raise FallbackError("Gemini API request timed out after retries")
-                    await asyncio.sleep(0.5 * (2**attempt))
-                except Exception as e:
-                    if attempt == self.max_retries:
-                        raise FallbackError(f"Gemini API invocation failed: {e}") from e
+                            timeout=self.timeout,
+                        )
+                        usage = getattr(response, "usage_metadata", None)
+                        if usage is not None:
+                            TOKENS.labels(kind="input").inc(usage.prompt_token_count or 0)
+                            TOKENS.labels(kind="output").inc(usage.candidates_token_count or 0)
+                        return GeminiClassificationResponse.model_validate_json(
+                            response.text or "{}"
+                        )
+                    except ValidationError as exc:
+                        raise FallbackError("Invalid classification response") from exc
+                    except asyncio.TimeoutError as exc:
+                        if attempt == self.max_retries:
+                            raise FallbackError(
+                                "Gemini API request timed out after retries"
+                            ) from exc
+                    except Exception as exc:
+                        if attempt == self.max_retries:
+                            raise FallbackError("Gemini API invocation failed") from exc
+                    finally:
+                        ATTEMPT_LATENCY.observe(time.monotonic()-started)
                     await asyncio.sleep(0.5 * (2**attempt))
 
             raise FallbackError("Exhausted retries calling Gemini API")
-        except ImportError:
-            return self._mock_llm_response(masked_text)
+        except ImportError as exc:
+            raise FallbackError("Google GenAI SDK is unavailable") from exc
 
     def _mock_llm_response(self, text: str) -> GeminiClassificationResponse:
         """Deterministic fallback parser for testing and environments without Gemini credentials."""
