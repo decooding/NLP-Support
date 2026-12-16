@@ -9,6 +9,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import HTMLResponse
+from fastapi.security import HTTPBearer
 from prometheus_client import generate_latest
 
 from support_dispatcher.domain.models import (
@@ -47,6 +48,17 @@ def require_access(request: Request) -> None:
 
 router = APIRouter(dependencies=[Depends(require_access)])
 
+# Describe the two separate credentials in OpenAPI. require_access still
+# enforces the environment and role policy, including the local test mode.
+integration_api = APIRouter(dependencies=[Depends(HTTPBearer(
+    scheme_name="IntegrationToken", auto_error=False,
+    description="SimBASE / INTEGRATION_TOKEN. Enter only the token, without Bearer.",
+))])
+operator_api = APIRouter(dependencies=[Depends(HTTPBearer(
+    scheme_name="OperatorToken", auto_error=False,
+    description="Operator / OPERATOR_TOKEN. Enter only the token, without Bearer.",
+))])
+
 
 def get_pipeline(request: Request) -> DispatcherPipeline:
     """Dependency injector extracting pipeline from app state."""
@@ -80,7 +92,7 @@ def operator_console() -> str:
 # --- Core Classification ---
 
 
-@router.post(
+@integration_api.post(
     "/classify", response_model=ClassificationResult, summary="Classify and route incoming ticket"
 )
 async def classify_ticket(
@@ -94,7 +106,7 @@ async def classify_ticket(
 # --- Ticketing System Endpoints ---
 
 
-@router.post(
+@integration_api.post(
     "/tickets",
     response_model=TicketRecord,
     status_code=status.HTTP_201_CREATED,
@@ -120,7 +132,7 @@ async def create_ticket(
     return record
 
 
-@router.post("/tickets/{ticket_id}/ack")
+@integration_api.post("/tickets/{ticket_id}/ack")
 def acknowledge(ticket_id: str, receipt: QueueReceipt,
                 storage: TicketStorage = Depends(get_storage)) -> dict[str, str]:
     record = storage.update(ticket_id, TicketUpdate(actual_queue=receipt.actual_queue,
@@ -130,12 +142,12 @@ def acknowledge(ticket_id: str, receipt: QueueReceipt,
     return {"ticket_id": ticket_id, "actual_queue": record.actual_queue or ""}
 
 
-@router.get("/tickets/{ticket_id}/history")
+@operator_api.get("/tickets/{ticket_id}/history")
 def history(ticket_id: str, storage: TicketStorage = Depends(get_storage)) -> list[dict[str, Any]]:
     return storage.history(ticket_id)
 
 
-@router.get(
+@operator_api.get(
     "/tickets",
     response_model=list[TicketRecord],
     summary="List tickets with optional status and category filters",
@@ -151,7 +163,7 @@ async def list_tickets(
     return storage.list(status=status, category=category, limit=limit, offset=offset)
 
 
-@router.get(
+@operator_api.get(
     "/tickets/stats",
     response_model=TicketStatsResponse,
     summary="Get ticketing system aggregate metrics",
@@ -163,7 +175,7 @@ async def get_ticket_stats(
     return storage.get_stats()
 
 
-@router.get(
+@operator_api.get(
     "/tickets/{ticket_id}",
     response_model=TicketRecord,
     summary="Get single ticket details by ID",
@@ -182,7 +194,7 @@ async def get_ticket(
     return record
 
 
-@router.patch(
+@operator_api.patch(
     "/tickets/{ticket_id}",
     response_model=TicketRecord,
     summary="Update ticket status, category, or notes (Operator resolution)",
@@ -203,7 +215,7 @@ async def update_ticket(
     return updated
 
 
-@router.delete(
+@operator_api.delete(
     "/tickets/{ticket_id}",
     summary="Delete a ticket by ID",
 )
@@ -246,10 +258,14 @@ def readiness_check(request: Request) -> dict[str, str]:
     return {"status": "ready"}
 
 
-@router.get("/metrics", summary="Prometheus metrics")
+@operator_api.get("/metrics", summary="Prometheus metrics")
 async def metrics() -> Response:
     """Exposes Prometheus application metrics."""
     return Response(content=generate_latest(), media_type="text/plain; version=0.0.4")
+
+
+router.include_router(integration_api)
+router.include_router(operator_api)
 
 
 __all__ = [

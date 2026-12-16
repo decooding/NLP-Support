@@ -61,3 +61,24 @@ def test_postgres_persistence_and_reconnect():
         assert repeat.json()["duplicate"] and repeat.json()["category"] == "DKA"
         client.delete(path, headers=operator).raise_for_status()
         assert client.get(path, headers=operator).status_code == 404
+
+
+def test_preview_roles_and_openapi():
+    config = Settings(DATABASE_PATH=":memory:", SYSTEM2_MODE="disabled", ENVIRONMENT="production",
+                      INTEGRATION_TOKEN=secrets.token_hex(), OPERATOR_TOKEN=secrets.token_hex())
+    with TestClient(create_app(config)) as c:
+        paths = c.get("/openapi.json").json()["paths"]
+        for path, methods in paths.items():
+            for verb, operation in methods.items():
+                if path in ("/ready", "/health"):
+                    assert not operation.get("security")
+                else:
+                    role = "IntegrationToken" if verb == "post" else "OperatorToken"
+                    assert operation["security"] == [{role: []}]
+        i = {"Authorization": f"Bearer {config.INTEGRATION_TOKEN}"}
+        o = {"Authorization": f"Bearer {config.OPERATOR_TOKEN}"}
+        sample = {"ticket_id": "DEMO", "text": "Ошибка 500"}
+        assert c.get("/tickets", headers=i).status_code == 401
+        assert c.post("/classify", json=sample, headers=o).status_code == 401
+        assert c.post("/classify", json=sample, headers=i).status_code == 200
+        assert c.get("/tickets/DEMO", headers=o).status_code == 200
