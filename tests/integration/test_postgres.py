@@ -38,7 +38,7 @@ def test_postgres_persistence_and_reconnect():
     integration = {"Authorization": f"Bearer {settings.INTEGRATION_TOKEN}"}
     operator = {"Authorization": f"Bearer {settings.OPERATOR_TOKEN}"}
     key = "SMOKE-" + uuid4().hex
-    ticket = {"ticket_id": key, "text": "Ошибка 500 в модуле табельного учета"}
+    ticket = {"ticket_id": key, "text": "Ошибка 500 в модуле табельного учета " + key}
     path = "/tickets/" + key
     receipt = {"actual_queue": "demo", "event_id": "ack-1"}
     edit = {"feedback": "correct", "category": "DKA", "resolved_by": "test",
@@ -59,6 +59,11 @@ def test_postgres_persistence_and_reconnect():
         assert len(client.get(path + "/history", headers=operator).json()) == 2
         repeat = client.post("/classify", json=ticket, headers=integration).raise_for_status()
         assert repeat.json()["duplicate"] and repeat.json()["category"] == "DKA"
+        fresh = dict(ticket, ticket_id=key + "-new")
+        result = client.post("/classify", json=fresh, headers=integration).raise_for_status().json()
+        assert result["source"] == "memory" and result["category"] == "DKA"
+        assert result["confidence"] is None and not result["duplicate"]
+        client.delete(path + "-new", headers=operator).raise_for_status()
         client.delete(path, headers=operator).raise_for_status()
         assert client.get(path, headers=operator).status_code == 404
 
