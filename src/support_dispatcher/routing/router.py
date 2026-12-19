@@ -17,7 +17,7 @@ class RoutedMessage:
     target_queue: str
     ticket_id: str
     category: str
-    confidence: float
+    confidence: float | None
     source: str
 
 
@@ -50,7 +50,7 @@ class DispatchRouter:
         )
         self.dispatched_history.append(message)
         logger.info(
-            "Ticket %s routed to %s (category: %s, confidence: %.2f, source: %s)",
+            "Ticket %s routed to %s (category: %s, confidence: %s, source: %s)",
             ticket.ticket_id,
             queue_name,
             result.category.value,
