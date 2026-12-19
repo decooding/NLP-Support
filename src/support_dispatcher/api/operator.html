@@ -49,7 +49,7 @@ button{cursor:pointer}button:hover{border-color:#2372b4;background:#eef6ff}
 <option value="GENERAL_INQUIRY">Консультация</option><option value="OTHER">Другое</option>
 </select></label>
 <label>Комментарий<input id="note" placeholder="Без персональных данных"></label>
-<div><small>К обучению допускаются подтверждённые метки. Переводы и неразрешённые споры исключаются.</small></div>
+<div><small>После сохранения подтверждение или исправление сразу учитывается для новых заявок с тем же текстом. При разногласиях нужна ручная проверка.</small></div>
 <button id="submit" class="primary">Сохранить решение</button>
 </form></section></div></main>
 <script>
@@ -73,6 +73,11 @@ function openTicket(t) {
  el('text').textContent=t.text;
  const p=t.original?.system1;
  el('pred').textContent=p?'Первый прогноз — '+p.category+' · '+p.version+' · оценка '+p.confidence.toFixed(3):'';
+ if(t.original?.model_version==='operator-memory-v1'){
+  el('pred').textContent=t.original.reason==='memory_review'
+    ?'По этому тексту есть спор, разные категории или отметка «Другое». Проверьте вручную.'
+    :'Память подтверждённых решений · '+t.original.category+' · точное совпадение текста. Модели не вызывались.';
+ }
  if(['dispute','uncertain'].includes(t.feedback))el('action').value='adjudicate';
  action();
 }
