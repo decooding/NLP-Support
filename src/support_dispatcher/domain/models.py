@@ -36,6 +36,7 @@ class ProcessingSource(str, Enum):
     SYSTEM2 = "system2"
     MANUAL = "manual"
     OPERATOR = "operator"
+    MEMORY = "memory"
 
 
 class TicketStatus(str, Enum):
@@ -69,7 +70,7 @@ class ClassificationResult(BaseModel):
 
     ticket_id: str = Field(..., description="Unique ticket identifier")
     category: TicketCategory = Field(..., description="Assigned category from taxonomy")
-    confidence: float = Field(..., ge=0.0, le=1.0, description="Score from the selected backend")
+    confidence: float | None = Field(..., ge=0.0, le=1.0, description="Model score, null for operator memory")
     source: ProcessingSource = Field(..., description="Origin of classification decision")
     status: TicketStatus = Field(..., description="Final processing status")
     trace_id: str = Field(..., description="Distributed tracing identifier")
@@ -102,7 +103,7 @@ class TicketRecord(BaseModel):
     text: str = Field(..., description="Redacted ticket text")
     metadata: dict[str, Any] = Field(default_factory=dict, description="Ticket metadata")
     category: TicketCategory = Field(..., description="Current category assigned to the ticket")
-    confidence: float = Field(..., description="Confidence score")
+    confidence: float | None = Field(..., description="Model score, null for operator memory")
     source: ProcessingSource = Field(..., description="Source of classification")
     status: TicketStatus = Field(..., description="Current ticket lifecycle status")
     trace_id: str = Field(..., description="Distributed tracing identifier")
