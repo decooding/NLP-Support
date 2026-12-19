@@ -12,9 +12,9 @@ from pydantic import ValidationError
 
 from support_dispatcher.core.config import Settings, CircuitBreakerOpenError, FallbackError
 from support_dispatcher.domain.models import (
-    ClassificationResult, Prediction, ProcessingSource, Ticket, TicketRecord, TicketStatus,
+    ClassificationResult, Prediction, ProcessingSource, Ticket, TicketCategory, TicketRecord, TicketStatus,
 )
-from support_dispatcher.infrastructure.storage import TicketStorage, text_hash, Conflict
+from support_dispatcher.infrastructure.storage import MEMORY_VERSION, TicketStorage, text_hash, Conflict
 from support_dispatcher.observability.metrics import (
     FALLBACK_REQUESTS_TOTAL, SYSTEM1_LATENCY_SECONDS, SYSTEM2_LATENCY_SECONDS,
     TICKET_REQUESTS_TOTAL, DECISIONS, generate_trace_id, log_audit_event,
@@ -44,13 +44,14 @@ class DispatcherPipeline:
 
     async def process_ticket(self, ticket: Ticket, trace_id: str | None = None) -> ClassificationResult:
         text = self.preprocessor.validate_and_clean(ticket)
+        fingerprint = text_hash(text)
         key = ticket.ticket_id
         owner = uuid.uuid4().hex
         tid = trace_id or generate_trace_id()
         ttl = 30 + self.settings.SYSTEM2_TOTAL_BUDGET_SECONDS + self.settings.LAYA_REMOTE_TIMEOUT_SECONDS
         deadline = time.monotonic() + ttl
         while True:
-            claim = self.storage.reserve(key, text_hash(text), owner, ttl)
+            claim = self.storage.reserve(key, fingerprint, owner, ttl)
             if isinstance(claim, TicketRecord):
                 return ClassificationResult(ticket_id=key, category=claim.category,
                     confidence=claim.confidence, source=claim.source, status=claim.status,
@@ -62,7 +63,22 @@ class DispatcherPipeline:
                 raise Conflict("Still processing. Retry this ticket ID")
             await asyncio.sleep(0.04)
         try:
-            result = await self._predict(key, text, tid)
+            category = self.storage.confirmed_category(fingerprint)
+            if category is None:
+                result = await self._predict(key, text, tid)
+            else:
+                review = category == TicketCategory.OTHER
+                result = ClassificationResult(
+                    ticket_id=key, trace_id=tid, category=category, confidence=None,
+                    model_version=MEMORY_VERSION,
+                    source=ProcessingSource.MANUAL if review else ProcessingSource.MEMORY,
+                    status=TicketStatus.PENDING_MANUAL_REVIEW if review else TicketStatus.ROUTED,
+                    reason="memory_review" if review else "confirmed_memory",
+                )
+            if self.settings.SHADOW_ONLY and result.status == TicketStatus.ROUTED:
+                result.reason = "shadow_" + result.reason
+                result.source = ProcessingSource.MANUAL
+                result.status = TicketStatus.PENDING_MANUAL_REVIEW
             self.storage.finish(ticket.model_copy(update={"text": text}), result, owner)
         finally:
             self.storage.release(key, owner)
@@ -106,10 +122,6 @@ class DispatcherPipeline:
             result.reason = "disabled"
             if self.system2.mode == "mock" or (self.system2.mode == "gemini" and self.system2.api_key):
                 await self._fallback(text, result)
-        if settings.SHADOW_ONLY and result.status == TicketStatus.ROUTED:
-            result.reason = "shadow_" + result.reason
-            result.source = ProcessingSource.MANUAL
-            result.status = TicketStatus.PENDING_MANUAL_REVIEW
         return result
 
     async def _fallback(self, text: str, result: ClassificationResult) -> None:
