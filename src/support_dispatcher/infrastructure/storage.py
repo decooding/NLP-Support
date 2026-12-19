@@ -34,6 +34,35 @@ def text_hash(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+MEMORY_VERSION = "operator-memory-v1"
+
+
+def _encode_record(record: TicketRecord) -> str:
+    """Older previews share this ledger and require a numeric score and a known source."""
+    if record.model_version != MEMORY_VERSION:
+        return record.model_dump_json()
+    data = record.model_dump(mode="json")
+    for item in (data, data["original"]):
+        if item is not None:
+            item["confidence"] = 0.0
+            if item["source"] == "memory":
+                item["source"] = "operator"
+    return json.dumps(data, ensure_ascii=False)
+
+
+def _decode_record(raw: str) -> TicketRecord:
+    record = TicketRecord.model_validate_json(raw)
+    if record.model_version == MEMORY_VERSION:
+        record.confidence = None
+        if record.original:
+            record.original.confidence = None
+            if record.original.reason == "confirmed_memory":
+                record.original.source = ProcessingSource.MEMORY
+                if not record.feedback:
+                    record.source = ProcessingSource.MEMORY
+    return record
+
+
 class TicketStorage:
     """All ticket mutations and feedback events are committed atomically."""
 
@@ -56,6 +85,7 @@ class TicketStorage:
             """CREATE TABLE IF NOT EXISTS tickets (
                 id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL,
                 status TEXT NOT NULL, category TEXT NOT NULL, record TEXT NOT NULL)""",
+            "CREATE INDEX IF NOT EXISTS tickets_memory_idx ON tickets(fingerprint, status)",
             """CREATE TABLE IF NOT EXISTS feedback (
                 ticket TEXT NOT NULL, revision INTEGER NOT NULL, event_id TEXT,
                 payload TEXT NOT NULL, created TEXT NOT NULL,
@@ -159,7 +189,7 @@ class TicketStorage:
         self._sql("""INSERT INTO tickets(id, fingerprint, status, category, record) VALUES(?,?,?,?,?)
             ON CONFLICT(id) DO UPDATE SET status=excluded.status, category=excluded.category,
             record=excluded.record""", record.ticket_id, fingerprint, record.status.value,
-                  record.category.value, record.model_dump_json())
+                  record.category.value, _encode_record(record))
 
     def save(self, record: TicketRecord) -> TicketRecord:
         with self._transaction(record.ticket_id):
@@ -178,7 +208,7 @@ class TicketStorage:
             if row:
                 if row[0] != fingerprint:
                     raise Conflict("Ticket ID already has another text")
-                return TicketRecord.model_validate_json(row[1])
+                return _decode_record(row[1])
             self._sql("DELETE FROM claims WHERE id=? AND expires<=?", key, time.time())
             claim = self._sql("SELECT fingerprint FROM claims WHERE id=?", key).fetchone()
             if claim:
@@ -208,7 +238,32 @@ class TicketStorage:
     def get(self, ticket_id: str) -> TicketRecord | None:
         with self._session():
             row = self._sql("SELECT record FROM tickets WHERE id=?", ticket_id).fetchone()
-            return TicketRecord.model_validate_json(row[0]) if row else None
+            return _decode_record(row[0]) if row else None
+
+    def confirmed_category(self, fingerprint: str) -> TicketCategory | None:
+        """Read current labels, never predictions, old revisions or redacted text.
+
+        None means no evidence. OTHER forces manual review for ambiguous matches.
+        """
+        with self._session():
+            rows = self._sql(
+                """SELECT record FROM tickets WHERE fingerprint=?
+                   AND status IN ('RESOLVED','CLOSED','PENDING_MANUAL_REVIEW')""",
+                fingerprint,
+            )
+            category = None
+            for (raw,) in rows:
+                record = _decode_record(raw)
+                if record.feedback in {"dispute", "uncertain"}:
+                    return TicketCategory.OTHER
+                if (record.feedback not in {"confirm", "correct", "adjudicate"}
+                        or record.status not in {TicketStatus.RESOLVED, TicketStatus.CLOSED}
+                        or not record.resolved_by):
+                    continue
+                if category is not None and category != record.category:
+                    return TicketCategory.OTHER
+                category = record.category
+            return category
 
     def list(self, status: TicketStatus | None = None, category: TicketCategory | None = None,
              limit: int = 50, offset: int = 0) -> list[TicketRecord]:
@@ -221,7 +276,7 @@ class TicketStorage:
             args.append(category.value)
         with self._session():
             rows = self._sql(sql + " ORDER BY id LIMIT ? OFFSET ?", *args, limit, offset).fetchall()
-            return [TicketRecord.model_validate_json(row[0]) for row in rows]
+            return [_decode_record(row[0]) for row in rows]
 
     def update(self, ticket_id: str, update: TicketUpdate) -> TicketRecord | None:
         with self._transaction(ticket_id):
